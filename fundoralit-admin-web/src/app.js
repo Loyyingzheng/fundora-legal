@@ -3670,7 +3670,9 @@ async function loadData(options = {}) {
       });
     }
     const pageData = unwrapPage(response);
-    setScopedData(pageData, loadRequest);
+    if (setScopedData(pageData, loadRequest) && state.activeTab === 'feedback' && state.feedbackView === 'SYSTEM_DIAGNOSTICS') {
+      refreshVisibleDiagnosticDetails(pageData);
+    }
   } catch (error) {
     if (!isLoadRequestCurrent(loadRequest)) return;
     // A failed background/forced refresh must not erase data the Admin was
@@ -3726,26 +3728,46 @@ async function loadDiagnosticQueueCounts(loadRequest = null, { renderAfter = tru
   return state.diagnosticQueueCounts;
 }
 
+function refreshVisibleDiagnosticDetails(pageData) {
+  for (const item of pageData?.content || []) {
+    const issueId = item?.issueId;
+    if (!issueId) continue;
+    const current = state.diagnosticDetails?.[issueId];
+    // Invalidate any previous in-flight generation, including a stale response
+    // from a previous list refresh. Keep cached evidence clearly labelled stale.
+    if (current) state.diagnosticDetails[issueId] = { ...current, stale: true, loading: false, promise: null };
+    if (isItemExpanded('diagnostic', issueId)) {
+      loadDiagnosticDetail(issueId, { force: true }).catch(() => {});
+    }
+  }
+}
+
 async function loadDiagnosticDetail(issueId, { force = false, renderAfter = true } = {}) {
   if (!issueId || !state.user) return null;
   const current = state.diagnosticDetails?.[issueId];
-  if (!force && current?.data) return current.data;
+  if (!force && current?.data && !current.stale) return current.data;
   if (current?.loading) return current.promise || null;
 
+  const owner = state.user.uid || state.user.email;
+  const canRender = () => renderAfter && state.activeTab === 'feedback' && state.feedbackView === 'SYSTEM_DIAGNOSTICS';
   const entry = { ...(current || {}), loading: true, error: '', data: current?.data || null };
+  const isCurrent = () => state.diagnosticDetails?.[issueId] === entry
+    && state.user && (state.user.uid || state.user.email) === owner;
   state.diagnosticDetails = { ...(state.diagnosticDetails || {}), [issueId]: entry };
-  if (renderAfter && !rerenderScopedItem('diagnostic', issueId)) render();
+  if (canRender() && !rerenderScopedItem('diagnostic', issueId)) render();
 
-  const promise = api(API_PATHS.feedback.diagnosticDetail(issueId))
+  const promise = api(API_PATHS.feedback.diagnosticDetail(issueId), { dedupe: false })
     .then((response) => {
+      if (!isCurrent()) return null;
       state.diagnosticDetails = {
         ...(state.diagnosticDetails || {}),
-        [issueId]: { loading: false, error: '', data: response || null, promise: null },
+        [issueId]: { loading: false, error: '', data: response || null, promise: null, stale: false },
       };
-      if (renderAfter && !rerenderScopedItem('diagnostic', issueId)) render();
+      if (canRender() && !rerenderScopedItem('diagnostic', issueId)) render();
       return response || null;
     })
     .catch((error) => {
+      if (!isCurrent()) return null;
       state.diagnosticDetails = {
         ...(state.diagnosticDetails || {}),
         [issueId]: {
@@ -3753,13 +3775,14 @@ async function loadDiagnosticDetail(issueId, { force = false, renderAfter = true
           error: toFriendlyErrorMessage(error, 'System diagnostic details could not be loaded.'),
           data: current?.data || null,
           promise: null,
+          stale: Boolean(current?.data),
         },
       };
-      if (renderAfter && !rerenderScopedItem('diagnostic', issueId)) render();
+      if (canRender() && !rerenderScopedItem('diagnostic', issueId)) render();
       throw error;
     });
 
-  state.diagnosticDetails = { ...(state.diagnosticDetails || {}), [issueId]: { ...entry, promise } };
+  entry.promise = promise;
   return promise;
 }
 
@@ -7262,10 +7285,28 @@ async function submitDiagnosticCompensationModal() {
   });
 }
 
+function databaseRecoveryMetricRows(item) {
+  const failureCount = item?.databaseFailureEventCount;
+  const recovered = item?.databaseUsersWithLatestLinkedRecovery;
+  const failureUsers = item?.databaseFailureUserCount;
+  // Backward-compatible with V146 detail responses; never turn missing data into 0.
+  if (!Number.isSafeInteger(failureCount) || failureCount <= 0) return [];
+  const rows = [['Database failure events', failureCount]];
+  if (Number.isSafeInteger(recovered) && recovered >= 0) {
+    rows.push(['Users with latest reported failure linked to verified recovery', recovered]);
+    if (Number.isSafeInteger(failureUsers) && failureUsers >= recovered) {
+      rows.push(['Users without linked recovery evidence', failureUsers - recovered]);
+    }
+  }
+  rows.push(['Recovery interpretation', 'Reported startup recovery only; does not certify all devices or resolve the global issue.']);
+  return rows;
+}
+
 function renderDiagnosticIssueItem(item) {
   const issueId = item?.issueId || '';
   const detailState = state.diagnosticDetails?.[issueId] || {};
-  const fullItem = detailState.data ? { ...item, ...detailState.data } : item;
+  const detailFresh = detailState.data && !detailState.stale && !detailState.loading && !detailState.error;
+  const fullItem = detailState.data ? (detailFresh ? { ...item, ...detailState.data } : { ...detailState.data, ...item }) : item;
   const status = String(fullItem?.status || 'OPEN').toUpperCase();
   const issueCode = fullItem?.issueCode || '';
   const isFallback = String(fullItem?.identityType || '').toUpperCase() === 'FINGERPRINT' || !issueCode;
@@ -7277,6 +7318,12 @@ function renderDiagnosticIssueItem(item) {
   const reportCount = Math.max(0, Number(fullItem?.reportCount) || 0);
 
   const detailChildren = [];
+  if (detailState.data && (detailState.stale || detailState.loading || detailState.error)) {
+    detailChildren.push(el('div', { class: 'notice warning inline-notice', text: detailState.loading ? 'Refreshing diagnostic evidence…' : `Showing cached diagnostic evidence. ${detailState.error || 'Refresh to verify current recovery status.'}` }));
+  }
+  if (detailState.error) {
+    detailChildren.push(el('button', { class: 'btn ghost small', text: 'Retry diagnostic details', onclick: () => loadDiagnosticDetail(issueId, { force: true }).catch(() => {}) }));
+  }
   if (detailState.loading && !detailState.data) {
     detailChildren.push(renderLoadingState('Loading system diagnostic...', 'Fetching the latest consented evidence for this canonical issue.'));
   } else if (detailState.error && !detailState.data) {
@@ -7291,7 +7338,8 @@ function renderDiagnosticIssueItem(item) {
         ['Module', fullItem.module],
         ['Severity', fullItem.severity],
         ['Affected Users', affectedUsers],
-        ['Reports', reportCount],
+        ['Reports (evidence rows)', reportCount],
+        ...databaseRecoveryMetricRows(fullItem),
         ['Android Environment Coverage', `${Math.max(0, Number(fullItem.environmentObservedUserCount) || 0)} / ${affectedUsers} users`],
         ['First Seen', formatDate(fullItem.firstSeenAt)],
         ['Last Seen', formatDate(fullItem.lastSeenAt)],
@@ -7343,7 +7391,7 @@ function renderDiagnosticIssueItem(item) {
     subtitle,
     statusNode: el('span', { class: getStatusClass(status), text: getStatusLabel(status) }),
     onToggle: (expanded) => {
-      if (expanded && !state.diagnosticDetails?.[issueId]?.data && !state.diagnosticDetails?.[issueId]?.loading) {
+      if (expanded && !state.diagnosticDetails?.[issueId]?.loading && !state.diagnosticDetails?.[issueId]?.error && (!state.diagnosticDetails?.[issueId]?.data || state.diagnosticDetails?.[issueId]?.stale)) {
         loadDiagnosticDetail(issueId).catch(() => {});
       }
     },
