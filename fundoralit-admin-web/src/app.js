@@ -31,6 +31,12 @@ let adminSessionMonitorId = null;
 let sessionExpiryHandling = false;
 let adminAuthStorageQueue = Promise.resolve();
 const adminApiReadInflight = new Map();
+let adminAuthEpoch = 0;
+let adminRefreshFlight = null;
+let jobHealthView = null;
+const assertAdminRequestEpoch = (epoch) => {
+  if (epoch !== adminAuthEpoch || !state.user) throw new Error('Admin session changed; discard this request.');
+};
 
 // Centralized admin API path presets.
 // Keep all backend route links here so future backend changes only need one small update.
@@ -2155,7 +2161,7 @@ async function persistAuthSession(session) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const payload = new TextEncoder().encode(JSON.stringify({
     ...session,
-    lastActivityAt: Number(lastAdminActivityAt || Date.now()),
+    lastActivityAt: Number(session.lastActivityAt || lastAdminActivityAt || Date.now()),
     storageVersion: 1,
   }));
   const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: adminStorageAad() }, key, payload);
@@ -2335,10 +2341,12 @@ function recordAdminActivity({ force = false } = {}) {
   if (!force && now - lastAdminActivityWriteAt < ADMIN_ACTIVITY_THROTTLE_MS) return;
   lastAdminActivityAt = now;
   lastAdminActivityWriteAt = now;
-  queueAdminAuthStorage(() => persistAuthSession(memoryAuthSession)).catch(() => {});
+  const snapshot = { ...memoryAuthSession, lastActivityAt: Number(lastAdminActivityAt || Date.now()) };
+  queueAdminAuthStorage(() => persistAuthSession(snapshot)).catch(() => {});
 }
 
 function resetSignedInRuntimeState() {
+  jobHealthView = null;
   invalidateLoadRequests();
   state.pendingMfa = null;
   state.totpEnrollment = null;
@@ -2457,10 +2465,14 @@ function saveAuthSession(session) {
     ...(session || {}),
     signedInAt: Number(session?.signedInAt || 0) || Date.now(),
   };
-  queueAdminAuthStorage(() => persistAuthSession(memoryAuthSession)).catch(() => {});
+  const snapshot = { ...memoryAuthSession, lastActivityAt: Number(lastAdminActivityAt || Date.now()) };
+  queueAdminAuthStorage(() => persistAuthSession(snapshot)).catch(() => {});
 }
 
 function clearAuthSession() {
+  adminAuthEpoch++;
+  jobHealthView = null;
+  adminApiReadInflight.clear();
   memoryAuthSession = null;
   state.criticalActionProof = null;
   queueAdminAuthStorage(() => clearStoredAuthSession()).catch(() => {});
@@ -2487,15 +2499,18 @@ function createFirebaseRestUser(session) {
   };
 }
 
-function applyAuthSession(session) {
+function applyAuthSession(session, { preserveActivity = false } = {}) {
+  adminAuthEpoch++;
+  jobHealthView = null;
+  adminApiReadInflight.clear();
   if (!session?.idToken || !session?.refreshToken || !session?.email) {
     clearAuthSession();
     state.user = null;
     state.adminSession = null;
     return null;
   }
+  if (!preserveActivity) resetAdminActivityClock();
   saveAuthSession(session);
-  resetAdminActivityClock();
   state.user = createFirebaseRestUser(memoryAuthSession);
   hydrateAdminTabDataCache();
   startAdminSessionMonitor();
@@ -2715,6 +2730,8 @@ async function updateAdminFirebasePassword(currentPassword, newPassword, mfaCode
 }
 
 async function recordCurrentAdminReauthentication(password, context = 'ADMIN_SECURITY', mfaCode = '') {
+  const epoch = adminAuthEpoch;
+  const uid = state.user?.uid;
   let session;
   try {
     session = await signInAdminWithPassword(state.user?.email, password, { persist: false });
@@ -2726,6 +2743,7 @@ async function recordCurrentAdminReauthentication(password, context = 'ADMIN_SEC
       email: error.email,
     }, mfaCode, { persist: false });
   }
+  if (!uid || epoch !== adminAuthEpoch || state.user?.uid !== uid || session.localId !== uid) throw new Error('Administrator session changed. Reopen the action.');
   applyAuthSession(session);
   return storeCriticalActionProofFromResponse(await api(API_PATHS.admin.reauthenticated, { method: 'POST', body: { context } }));
 }
@@ -2974,7 +2992,17 @@ function assertSessionActive(session = memoryAuthSession) {
   }
 }
 
-async function refreshFirebaseAuthSession(existing = memoryAuthSession) {
+function refreshFirebaseAuthSession(existing = memoryAuthSession) {
+  if (existing !== memoryAuthSession) return Promise.reject(new Error('Admin session changed; discard token refresh.'));
+  const epoch = adminAuthEpoch;
+  if (adminRefreshFlight?.epoch === epoch) return adminRefreshFlight.promise;
+  const promise = performFirebaseTokenRefresh(existing, epoch).finally(() => {
+    if (adminRefreshFlight?.promise === promise) adminRefreshFlight = null;
+  });
+  adminRefreshFlight = { epoch, promise };
+  return promise;
+}
+async function performFirebaseTokenRefresh(existing, epoch) {
   assertSessionActive(existing);
   if (!existing?.refreshToken) throw new Error('Your admin session expired. Please sign in again.');
   const body = new URLSearchParams({
@@ -2985,25 +3013,30 @@ async function refreshFirebaseAuthSession(existing = memoryAuthSession) {
   try {
     response = await firebaseFormRequest(FIREBASE_SECURE_TOKEN_BASE_URL, 'token', body);
   } catch (error) {
-    handleAdminSessionExpired('refresh', { source: 'token-refresh-failed' });
+    if (epoch === adminAuthEpoch) handleAdminSessionExpired('refresh', { source: 'token-refresh-failed' });
     throw error;
   }
+  assertAdminRequestEpoch(epoch);
+  assertSessionActive(existing);
   const session = normalizeSignInSession(response, existing);
-  if (!session.idToken || !session.refreshToken) {
+  if (session.localId !== existing.localId || !session.idToken || !session.refreshToken || !(response?.idToken || response?.id_token || response?.access_token)) {
     handleAdminSessionExpired('refresh', { source: 'token-refresh-invalid' });
     throw new Error('Firebase did not return a refreshed admin token.');
   }
-  applyAuthSession(session);
+  // A background token refresh is not user activity and must not reset idle expiry.
+  saveAuthSession(session);
   return session;
 }
 
 async function restoreAuthSession() {
+  const initialEpoch = ++adminAuthEpoch;
   stopAdminSessionMonitor();
   memoryAuthSession = null;
   state.user = null;
   state.adminSession = null;
   await adminAuthStorageQueue.catch(() => {});
   const stored = await getStoredAuthSession();
+  if (initialEpoch !== adminAuthEpoch) return null;
   if (!stored) {
     resetAdminActivityClock();
     return null;
@@ -3014,16 +3047,18 @@ async function restoreAuthSession() {
     resetAdminActivityClock();
     return null;
   }
-  applyAuthSession(stored);
-  lastAdminActivityAt = Number(stored.lastActivityAt || stored.signedInAt || Date.now());
+  applyAuthSession(stored, { preserveActivity: true });
+  const restoreEpoch = adminAuthEpoch;
   try {
     await refreshFirebaseAuthSession(memoryAuthSession);
     await loadAdminSession();
     return state.user;
   } catch (error) {
-    clearAuthSession();
-    state.user = null;
-    state.adminSession = null;
+    if (restoreEpoch === adminAuthEpoch) {
+      clearAuthSession();
+      state.user = null;
+      state.adminSession = null;
+    }
     throw error;
   }
 }
@@ -3290,7 +3325,7 @@ function buildAdminApiInflightKey(path, options = {}) {
     if (value === undefined || value === null || value === '') return;
     url.searchParams.set(key, String(value));
   });
-  return `${normalizedTrim(state.user?.email || '').toLowerCase()}|${service}|${url.toString()}`;
+  return `${adminAuthEpoch}|${state.user?.uid || ''}|${service}|${url.toString()}`;
 }
 
 async function api(path, options = {}) {
@@ -3307,6 +3342,8 @@ async function api(path, options = {}) {
 }
 
 async function executeApiRequest(path, options = {}) {
+  const epoch = adminAuthEpoch;
+  assertAdminRequestEpoch(epoch);
   const service = options.service || 'core';
   const baseUrl = service === 'collaboration' ? collaborationApiBaseUrl : coreApiBaseUrl;
   if (!baseUrl) {
@@ -3338,18 +3375,23 @@ async function executeApiRequest(path, options = {}) {
 
   const method = options.method || 'GET';
   let headers = await createAuthenticatedApiHeaders(`${url.pathname}${url.search}`, requestOptions, body, options.forceTokenRefresh === true);
-  let response = await fetch(url.toString(), { method, headers, body });
+  assertAdminRequestEpoch(epoch);
+  const signal = options.signal;
+  let response = await fetch(url.toString(), { method, headers, body, signal, ...(options.cache ? { cache: options.cache } : {}) });
   let parsed = await readApiResponsePayload(response);
+  assertAdminRequestEpoch(epoch);
 
   // Only a Firebase token failure is eligible for one refresh. Business 401s
   // such as ADMIN_MFA_REQUIRED must be surfaced as-is and must never be replayed.
   if (options.forceTokenRefresh !== true && isRetryableFirebaseTokenFailure(response.status, parsed.json)) {
     try {
       headers = await createAuthenticatedApiHeaders(`${url.pathname}${url.search}`, requestOptions, body, true);
-      response = await fetch(url.toString(), { method, headers, body });
+      assertAdminRequestEpoch(epoch);
+      response = await fetch(url.toString(), { method, headers, body, signal, ...(options.cache ? { cache: options.cache } : {}) });
       parsed = await readApiResponsePayload(response);
+      assertAdminRequestEpoch(epoch);
     } catch (error) {
-      if (isAdminAuthFailure(error)) handleAdminSessionExpired('refresh', { source: 'api-token-refresh' });
+      if (epoch === adminAuthEpoch && isAdminAuthFailure(error)) handleAdminSessionExpired('refresh', { source: 'api-token-refresh' });
       throw error;
     }
   }
@@ -3374,6 +3416,8 @@ async function executeApiRequest(path, options = {}) {
 }
 
 async function apiRaw(path, options = {}) {
+  const epoch = adminAuthEpoch;
+  assertAdminRequestEpoch(epoch);
   const service = options.service || 'core';
   const baseUrl = service === 'collaboration' ? collaborationApiBaseUrl : coreApiBaseUrl;
   if (!baseUrl) {
@@ -3389,16 +3433,21 @@ async function apiRaw(path, options = {}) {
 
   const method = options.method || 'GET';
   let headers = await createAuthenticatedApiHeaders(`${url.pathname}${url.search}`, options, undefined, options.forceTokenRefresh === true);
+  assertAdminRequestEpoch(epoch);
   let response = await fetch(url.toString(), { method, headers });
+  assertAdminRequestEpoch(epoch);
 
   if (options.forceTokenRefresh !== true && response.status === 401) {
     const preview = await readApiResponsePayload(response.clone());
+    assertAdminRequestEpoch(epoch);
     if (isRetryableFirebaseTokenFailure(response.status, preview.json)) {
       try {
         headers = await createAuthenticatedApiHeaders(`${url.pathname}${url.search}`, options, undefined, true);
+        assertAdminRequestEpoch(epoch);
         response = await fetch(url.toString(), { method, headers });
+        assertAdminRequestEpoch(epoch);
       } catch (error) {
-        if (isAdminAuthFailure(error)) handleAdminSessionExpired('refresh', { source: 'api-raw-token-refresh' });
+        if (epoch === adminAuthEpoch && isAdminAuthFailure(error)) handleAdminSessionExpired('refresh', { source: 'api-raw-token-refresh' });
         throw error;
       }
     }
@@ -3406,6 +3455,7 @@ async function apiRaw(path, options = {}) {
 
   if (!response.ok) {
     const parsed = await readApiResponsePayload(response);
+    assertAdminRequestEpoch(epoch);
     const json = parsed.json;
     const error = buildApiError(response.status, json, service, url.toString());
     if (isAdminAuthFailure(error)) {
@@ -6527,6 +6577,53 @@ function renderFeedbackViewTabs() {
   );
 }
 
+async function refreshJobHealth() {
+  if (jobHealthView?.loading) return;
+  const epoch = adminAuthEpoch;
+  const view = { loading: true, rows: [] };
+  jobHealthView = view;
+  render();
+  const services = ['core', 'collaboration'];
+  const rows = await Promise.all(services.map(async service => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 45000);
+    try {
+      const data = await api('/api/admin/operations/job-health', { service, dedupe: false, signal: controller.signal });
+      if (!data?.jobs || !['PROCESS_LOCAL', 'PROCESS_AND_PERSISTED'].includes(data.scope)) throw new Error('Invalid job health response');
+      return { service, data };
+    } catch (error) {
+      return { service, error: error?.name === 'AbortError' ? 'Request timed out' : 'Unavailable or access denied' };
+    } finally { clearTimeout(timeout); }
+  }));
+  if (epoch !== adminAuthEpoch || jobHealthView !== view || !state.user) return;
+  jobHealthView = { loading: false, rows };
+  if (state.activeTab === 'feedback' && state.feedbackView === 'SYSTEM_DIAGNOSTICS') render();
+}
+
+function renderJobHealthPanel() {
+  const view = jobHealthView;
+  const format = value => value ? new Date(value).toLocaleString() : 'Not recorded';
+  const outcomeLabel = value => String(value || 'UNKNOWN').replace(/_/g, ' ');
+  return el('section', { class: 'card' }, [
+    el('h3', { text: 'Backend job health' }),
+    el('p', { class: 'muted', text: 'Read-only job health. Live state and persisted completed runs are shown separately. NO DATA means no due work, not proof that the backlog is empty. No automatic polling.' }),
+    el('button', { class: 'btn ghost', type: 'button', text: view?.loading ? 'Checking…' : 'Check backend jobs', disabled: Boolean(view?.loading), onclick: () => refreshJobHealth() }),
+    ...(view?.rows || []).map(row => el('div', { class: 'nested-details' }, [
+      el('h4', { text: row.service === 'core' ? 'Core' : 'Collaboration' }),
+      row.error ? el('p', { class: 'muted', text: row.error }) : el('div', {}, [
+        el('p', { class: 'muted', text: `Observed ${format(row.data.observedAt)} · Since ${format(row.data.observedSince)}` }),
+        el('p', { class: 'muted', text: `Persistence: ${row.data.persistenceStatus || 'PROCESS LOCAL ONLY'}` }),
+        ...Object.entries(row.data.jobs).map(([name, job]) => el('div', { class: 'card' }, [
+          el('strong', { text: `${outcomeLabel(name)}: ${outcomeLabel(job.outcome)}` }),
+          el('p', { class: 'muted', text: `Started ${format(job.lastStartedAt)} · Finished ${format(job.lastFinishedAt)}` }),
+          el('p', { text: `Last successful: ${format(job.lastSuccessfulAt)} · Scanned ${job.scanned} · Completed ${job.completed} · Failed ${job.failed}` }),
+          row.data.persistedJobs?.[name] ? el('p', { class: 'muted', text: `Persisted ${outcomeLabel(row.data.persistedJobs[name].outcome)} · Finished ${format(row.data.persistedJobs[name].lastFinishedAt)} · Last successful ${format(row.data.persistedJobs[name].lastSuccessfulAt)} · Consecutive failures ${row.data.persistedJobs[name].consecutiveFailures} · Failed runs ${row.data.persistedJobs[name].totalFailedRuns}` }) : null,
+        ])),
+      ]),
+    ])),
+  ]);
+}
+
 function renderDiagnosticToolbar() {
   const counts = state.diagnosticQueueCounts || {};
   const statuses = [
@@ -9447,7 +9544,7 @@ function getSubscriptionSupportActionState(summary, permissions = {}) {
   const status = normalizedSubscriptionStatus(normalizedSummary);
   const effectivePro = isEffectiveProSubscription(normalizedSummary);
   const cancellationScheduled = subscriptionHasScheduledCancellation(normalizedSummary);
-  const canRequest = permissions.supportAdmin !== false;
+  const canRequest = permissions.supportAdmin === true;
   const actions = [];
   const pendingForUser = pendingSubscriptionRequestsForUser(normalizedSummary);
   const blockingPending = pendingForUser[0] || null;
@@ -9829,9 +9926,34 @@ function renderSubscriptionSupportSummary(summary, permissions = {}) {
   ]);
 }
 
-function openSubscriptionSupportRequestModal(summary, requestType = 'GRANT_COMPENSATION_DAYS') {
-  const normalizedSummary = normalizeSubscriptionUserSummary(summary || {});
-  const actionState = getSubscriptionSupportActionState(normalizedSummary, state.data?.permissions || {});
+let entitlementLookupVersion = 0;
+async function lookupVerifiedEntitlement(path, selected) {
+  const epoch = adminAuthEpoch;
+  const version = ++entitlementLookupVersion;
+  const tab = state.activeTab;
+  const modal = state.modal;
+  if (!selected?.userId || !selected?.email) throw new Error('Exact user identity is required.');
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 45000);
+  try {
+    const result = await api(path, { params: { email: selected.email }, dedupe: false, signal: controller.signal, cache: 'no-store' });
+    if (epoch !== adminAuthEpoch || version !== entitlementLookupVersion || tab !== state.activeTab || state.modal !== modal || !state.user) return null;
+    if (String(result?.userId || '') !== String(selected.userId) || normalizedEmail(result?.email) !== normalizedEmail(selected.email) || !result?.supportRevision) {
+      throw new Error('Could not verify the exact user and entitlement. Refresh before applying changes.');
+    }
+    return result;
+  } catch (error) {
+    if (epoch !== adminAuthEpoch || version !== entitlementLookupVersion || tab !== state.activeTab || state.modal !== modal || !state.user) return null;
+    throw error;
+  } finally { clearTimeout(timeout); }
+}
+async function openSubscriptionSupportRequestModal(summary, requestType = 'GRANT_COMPENSATION_DAYS') {
+  let fresh;
+  try { fresh = await lookupVerifiedEntitlement(API_PATHS.subscriptionSupport.user, normalizeSubscriptionUserSummary(summary || {})); }
+  catch (error) { setMessage(error, true); render(); return; }
+  if (!fresh) return;
+  const normalizedSummary = normalizeSubscriptionUserSummary(fresh);
+  const actionState = getSubscriptionSupportActionState(normalizedSummary, fresh.permissions || {});
   const action = actionState.actions.find((item) => item.type === requestType);
   if (!action || !action.enabled) {
     const reason = action?.pending
@@ -9848,7 +9970,9 @@ function openSubscriptionSupportRequestModal(summary, requestType = 'GRANT_COMPE
     title: subscriptionRequestLabel(requestType),
     summary: normalizedSummary,
     targetUserId: normalizedSummary.userId || '',
-    targetUserEmail: normalizedSummary.email || state.adminFilters.userEmail || '',
+    targetUserEmail: normalizedSummary.email,
+    expectedRevision: fresh.supportRevision,
+    verifiedPermissions: fresh.permissions,
     requestType,
     requestedDays: requestType === 'GRANT_COMPENSATION_DAYS' || requestType === 'GRANT_TRIAL' ? 7 : '',
     requestedExpiresAt: requestType === 'CORRECT_TO_PRO' ? toDateTimeLocalValue(now.toISOString()) : '',
@@ -9932,7 +10056,7 @@ function renderSubscriptionSupportRequestModal() {
 
 async function submitSubscriptionSupportRequestModal() {
   const modal = state.modal;
-  const actionState = getSubscriptionSupportActionState(modal.summary || {}, state.data?.permissions || {});
+  const actionState = getSubscriptionSupportActionState(modal.summary || {}, modal.verifiedPermissions || {});
   const action = actionState.actions.find((item) => item.type === modal.requestType);
   if (!action || !action.enabled) {
     return validationError(action?.pending
@@ -9944,6 +10068,7 @@ async function submitSubscriptionSupportRequestModal() {
   const body = {
     targetUserId: modal.targetUserId || null,
     targetUserEmail: modal.targetUserEmail || null,
+    expectedRevision: modal.expectedRevision,
     requestType: modal.requestType,
     reason: reason.value,
     evidenceNote: normalizedTrim(modal.evidenceNote) || null,
@@ -16243,7 +16368,10 @@ function renderSignedIn() {
     return renderAdminShell(children);
   }
 
-  if (state.activeTab === 'feedback') children.push(renderFeedbackToolbar());
+  if (state.activeTab === 'feedback') {
+    children.push(renderFeedbackToolbar());
+    if (state.feedbackView === 'SYSTEM_DIAGNOSTICS') children.push(renderJobHealthPanel());
+  }
   else children.push(el('div', { class: 'toolbar' }, [el('button', { class: 'btn', text: state.loading ? 'Loading...' : 'Refresh', disabled: state.loading, onclick: () => loadData({ force: true }) })]));
 
   if (state.activeTab === 'premium') children.push(renderRewardSurveyAnalytics());
@@ -16620,7 +16748,15 @@ function renderUnifiedEntitlementSupportWorkspace(proSummary, memberUser, permis
   ]);
 }
 
-function openMemberOverrideModal(user, mode) {
+async function openMemberOverrideModal(user, mode) {
+  let fresh;
+  try { fresh = await lookupVerifiedEntitlement(API_PATHS.memberSupport.user, user); }
+  catch (error) { setMessage(error, true); render(); return; }
+  if (!fresh) return;
+  if (!fresh.member || (mode === 'NONE' ? String(fresh.member.adminOverrideMode || 'NONE').toUpperCase() === 'NONE' : resolveMemberOverridePrimaryAction(fresh.member).mode !== mode)) {
+    setMessage('Member state has changed. Refresh the user list and select an action again.', true); render(); return;
+  }
+  user = fresh;
   // Modal state owns its own busy lifecycle. Background page/list refreshes must
   // never make a newly opened critical-action modal look as if it is submitting.
   state.modal = {
@@ -16664,6 +16800,7 @@ function memberOverrideConfirmPhrase(mode) {
 
 async function submitMemberOverrideModal() {
   const m = state.modal;
+  const adminUid = state.user?.uid;
   const reasonCheck = requireAuditReason(m.reason, 'the Member override');
   if (!reasonCheck.ok) return validationError(reasonCheck.message, 'reason');
   const expiresAt = m.expiresAt ? fromDateTimeLocalValue(m.expiresAt) : null;
@@ -16681,10 +16818,13 @@ async function submitMemberOverrideModal() {
     reason: reasonCheck.value,
     expiresAt,
     confirmPhrase: memberOverrideConfirmPhrase(m.mode),
-    idempotencyKey: createAdminIdempotencyKey('member_override'),
+    idempotencyKey: m.idempotencyKey || (m.idempotencyKey = createAdminIdempotencyKey('member_override')),
+    expectedRevision: m.user.supportRevision,
+    expectedEmail: m.user.email,
   };
 
   const applyWithProof = (reauthToken) => {
+    if (!adminUid || state.user?.uid !== adminUid || state.modal !== m) throw new Error('The verified action is no longer active. Reopen it.');
     if (state.modal?.kind === 'memberOverride') {
       state.modal.loading = true;
       state.modal.loadingLabel = 'Applying…';
@@ -16698,6 +16838,7 @@ async function submitMemberOverrideModal() {
   };
 
   const freshProof = async () => {
+    if (!adminUid || state.user?.uid !== adminUid || state.modal !== m) throw new Error('The verified action is no longer active. Reopen it.');
     state.criticalActionProof = null;
     if (state.modal?.kind === 'memberOverride') {
       state.modal.loading = true;
@@ -16706,7 +16847,7 @@ async function submitMemberOverrideModal() {
       render();
     }
     const verified = await promptCriticalActionReauthentication('MEMBER_OVERRIDE');
-    if (!verified) throw new Error('Recent administrator verification is required.');
+    if (!verified || state.user?.uid !== adminUid || state.modal !== m) throw new Error('Recent administrator verification is required.');
     const token = takeCriticalActionProofToken();
     if (!token) throw new Error('Critical-action verification expired. Verify again and retry.');
     return token;
@@ -16721,7 +16862,7 @@ async function submitMemberOverrideModal() {
     } catch (error) {
       const retryableSecurityFailure = isAdminRecentReauthenticationError(error) || isCriticalActionProofError(error);
       if (!retryableSecurityFailure) throw error;
-      if (state.modal) {
+      if (state.modal === m && state.user?.uid === adminUid) {
         state.modal.message = 'Administrator verification completed. Applying the Member override…';
         render();
       }
@@ -16734,19 +16875,17 @@ async function submitMemberOverrideModal() {
     // instead of waiting for the background list refresh, which can be delayed by
     // provider reconciliation or a cold backend. This also makes it obvious that
     // the post-TOTP continuation actually completed.
+    if (state.modal !== m || state.user?.uid !== adminUid) return;
     mergeMemberSupportResultIntoSubscriptionUserList(result, m.user);
     await refreshAfterAdminMutation('Member entitlement updated.', {
       path: API_PATHS.memberSupport.override(m.user.userId),
       result,
     });
   } catch (error) {
-    if (state.modal) {
+    if (state.modal === m && state.user?.uid === adminUid) {
       state.modal.loading = false;
       state.modal.loadingLabel = '';
       setModalError(error, '');
-    } else {
-      setMessage(error, true);
-      render();
     }
   }
 }

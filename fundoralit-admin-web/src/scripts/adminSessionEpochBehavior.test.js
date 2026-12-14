@@ -1,0 +1,24 @@
+'use strict';
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const path=require('node:path');
+const vm=require('node:vm');
+const source=fs.readFileSync(path.join(__dirname,'../app.js'),'utf8');
+const guard=source.slice(source.indexOf('const assertAdminRequestEpoch ='),source.indexOf('// Centralized admin API path presets.'));
+const methods=source.slice(source.indexOf('function refreshFirebaseAuthSession('),source.indexOf('async function restoreAuthSession('));
+let calls=0, saved=0, resolveRequest;
+const a={localId:'A',refreshToken:'test-A',idToken:'old-A'};
+const b={localId:'B',refreshToken:'test-B',idToken:'old-B'};
+const c=vm.createContext({URLSearchParams, state:{user:a},adminAuthEpoch:1,adminRefreshFlight:null,memoryAuthSession:a,FIREBASE_SECURE_TOKEN_BASE_URL:'mock',assertSessionActive:()=>{},firebaseFormRequest:()=>{calls++;return new Promise(r=>resolveRequest=r)},normalizeSignInSession:(r)=>r,handleAdminSessionExpired:()=>{throw new Error('unexpected expiry')},saveAuthSession:s=>{saved++;c.memoryAuthSession=s;}});
+vm.runInContext(guard+'\n'+methods,c);
+(async()=>{
+  const first=c.refreshFirebaseAuthSession(), second=c.refreshFirebaseAuthSession();
+  assert.equal(first,second);assert.equal(calls,1);
+  const reject=assert.rejects(first,/session changed/);
+  c.adminAuthEpoch=2;c.memoryAuthSession=b;c.state.user=b;
+  resolveRequest({...a,idToken:'new-A'});await reject;
+  assert.equal(c.memoryAuthSession,b);assert.equal(saved,0);
+  const valid=c.refreshFirebaseAuthSession();resolveRequest({...b,idToken:'new-B'});await valid;
+  assert.equal(c.memoryAuthSession.idToken,'new-B');assert.equal(saved,1);assert.equal(calls,2);
+  console.log('PASS: single-flight refresh and stale session rejection');
+})().catch(e=>{console.error(e);process.exitCode=1});
